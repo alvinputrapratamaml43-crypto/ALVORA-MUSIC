@@ -40,8 +40,6 @@ jobs:
           java-version: 17
 
       - uses: android-actions/setup-android@v3
-        with:
-          packages: platform-tools
 
       - name: Pasang SDK, NDK, CMake
         run: sdkmanager "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018" "cmake;3.22.1"
@@ -52,8 +50,8 @@ jobs:
         working-directory: ${{ env.PROJECT }}
         run: |
           if [ -n "$DEBUG_KEYSTORE_BASE64" ]; then
-            mkdir -p "$HOME/.android/auralis"
-            echo "$DEBUG_KEYSTORE_BASE64" | base64 -d > "$HOME/.android/auralis/debug.keystore"
+            mkdir -p "$HOME/.android/alvora"
+            echo "$DEBUG_KEYSTORE_BASE64" | base64 -d > "$HOME/.android/alvora/debug.keystore"
           fi
           if [ -n "$GOOGLE_SERVICES_JSON" ]; then
             printf '%s' "$GOOGLE_SERVICES_JSON" > android/app/google-services.json
@@ -65,21 +63,15 @@ jobs:
       - name: Build APK
         working-directory: ${{ env.PROJECT }}
         run: |
-          # Buang library Discord/WebRTC yang filenya tidak ada
-          sed -i '/implementation(files("libs\/discord_partner_sdk.jar"/d' android/app/build.gradle.kts
           chmod +x gradlew
-          set -o pipefail
-          ./gradlew :app:assembleDebug 2>&1 | tee "$RUNNER_TEMP/build.log"
+          ./gradlew :app:assembleDebug --stacktrace
 
-      - name: Ringkasan error
-        if: failure()
+      - name: Tampilkan SHA-1 untuk Google Sign-In
+        working-directory: ${{ env.PROJECT }}
         run: |
-          LOG="$RUNNER_TEMP/build.log"
-          [ -f "$LOG" ] || exit 0
-          echo "===== BARIS ERROR ====="
-          grep -E "^e: |error:|ERROR:" "$LOG" | head -n 30 || true
-          echo "===== PENYEBAB ====="
-          grep -A 15 "What went wrong" "$LOG" | head -n 40 || true
+          echo "===== SHA-1 DEBUG (salin nilai SHA1 ini) ====="
+          ./gradlew :app:signingReport | grep -A8 "Variant: debug" || true
+          echo "=============================================="
 
       - name: Ganti nama APK
         run: cp "$PROJECT"/android/app/build/outputs/apk/debug/app-debug.apk ALVORA-MUSIC.apk
