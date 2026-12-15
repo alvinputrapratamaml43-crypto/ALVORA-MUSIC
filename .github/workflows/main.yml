@@ -65,8 +65,21 @@ jobs:
       - name: Build APK
         working-directory: ${{ env.PROJECT }}
         run: |
+          # Buang library Discord/WebRTC yang filenya tidak ada
+          sed -i '/implementation(files("libs\/discord_partner_sdk.jar"/d' android/app/build.gradle.kts
           chmod +x gradlew
-          ./gradlew :app:assembleDebug --stacktrace
+          set -o pipefail
+          ./gradlew :app:assembleDebug 2>&1 | tee "$RUNNER_TEMP/build.log"
+
+      - name: Ringkasan error
+        if: failure()
+        run: |
+          LOG="$RUNNER_TEMP/build.log"
+          [ -f "$LOG" ] || exit 0
+          echo "===== BARIS ERROR ====="
+          grep -E "^e: |error:|ERROR:" "$LOG" | head -n 30 || true
+          echo "===== PENYEBAB ====="
+          grep -A 15 "What went wrong" "$LOG" | head -n 40 || true
 
       - name: Ganti nama APK
         run: cp "$PROJECT"/android/app/build/outputs/apk/debug/app-debug.apk ALVORA-MUSIC.apk
