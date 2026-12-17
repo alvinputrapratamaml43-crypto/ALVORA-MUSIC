@@ -1,0 +1,144 @@
+name: Build APK ALVORA MUSIC
+
+on:
+  push:
+    branches: [main, master]
+    paths: ['**.zip', '.github/workflows/build-apk.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      POTOKEN_API_KEY: ${{ secrets.POTOKEN_API_KEY }}
+      DEBUG_KEYSTORE_BASE64: ${{ secrets.DEBUG_KEYSTORE_BASE64 }}
+      GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Ekstrak zip
+        run: |
+          ZIP=$(ls -t *.zip 2>/dev/null | head -n1)
+          if [ -z "$ZIP" ]; then echo "::error::Belum ada file zip di repo"; exit 1; fi
+          if [ "$(ls *.zip | wc -l)" -gt 1 ]; then echo "::error::Sisakan satu file zip saja"; exit 1; fi
+          unzip -q "$ZIP" -d "$RUNNER_TEMP/src"
+          GRADLEW=$(find "$RUNNER_TEMP/src" -maxdepth 3 -name gradlew | head -n1)
+          if [ -z "$GRADLEW" ]; then echo "::error::gradlew tidak ada di dalam zip"; exit 1; fi
+          echo "PROJECT=$(dirname "$GRADLEW")" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Pasang SDK, NDK, CMake
+        run: |
+          SDKMANAGER=$(find "$ANDROID_HOME/cmdline-tools" -name sdkmanager -type f | head -n1)
+          if [ -z "$SDKMANAGER" ]; then echo "::error::sdkmanager tidak ditemukan di $ANDROID_HOME"; exit 1; fi
+          yes | "$SDKMANAGER" --licenses > /dev/null || true
+          "$SDKMANAGER" "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018" "cmake;3.22.1"
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Pasang file rahasia (opsional)
+        working-directory: ${{ env.PROJECT }}
+        run: |
+          if [ -n "$DEBUG_KEYSTORE_BASE64" ]; then
+            mkdir -p "$HOME/.android/alvora"
+            echo "$DEBUG_KEYSTORE_BASE64" | base64 -d > "$HOME/.android/alvora/debug.keystore"
+          fi
+          if [ -n "$GOOGLE_SERVICES_JSON" ]; then
+            printf '%s' "$GOOGLE_SERVICES_JSON" > android/app/google-services.json
+          fi
+          if [ -n "$POTOKEN_API_KEY" ]; then
+            echo "POTOKEN_API_KEY=$POTOKEN_API_KEY" > secrets.properties
+          fi
+
+      - name: Build APK
+        working-directory: ${{ env.PROJECT }}
+        run: |
+          chmod +x gradlew
+          ./gradlew :app:assembleDebug --stacktrace
+
+      - name: Tampilkan SHA-1 untuk Google Sign-In
+        working-directory: ${{ env.PROJECT }}
+        run: |
+          echo "===== SHA-1 DEBUG (salin nilai SHA1 ini) ====="
+          ./gradlew :app:signingReport | grep -A8 "Variant: debug" || true
+          echo "=============================================="
+
+      - name: Ganti nama APK
+        run: cp "$PROJECT"/android/app/build/outputs/apk/debug/app-debug.apk ALVORA-MUSIC.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ALVORA-MUSIC-apk
+          path: ALVORA-MUSIC.apk
+
+      - name: Terbitkan di halaman Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VER=$(grep -m1 'versionName = ' "$PROJECT/android/app/build.gradle.kts" | sed 's/.*"\(.*\)".*/\1/')
+          gh release create "v$VER" ALVORA-MUSIC.apk --title "ALVORA MUSIC v$VER" --notes "Commit ${{ github.sha }}" --target "${{ github.sha }}"
+
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Ekstrak zip
+        shell: pwsh
+        run: |
+          $zip = Get-ChildItem -Filter *.zip | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+          if (-not $zip) { Write-Error "Belum ada file zip di repo"; exit 1 }
+          Expand-Archive -Path $zip.FullName -DestinationPath "$env:RUNNER_TEMP\src" -Force
+          $gradlew = Get-ChildItem -Path "$env:RUNNER_TEMP\src" -Recurse -Filter gradlew.bat | Select-Object -First 1
+          if (-not $gradlew) { Write-Error "gradlew.bat tidak ada di dalam zip"; exit 1 }
+          "PROJECT=$($gradlew.DirectoryName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Pasang VLC dan WiX
+        shell: pwsh
+        run: |
+          choco install vlc wixtoolset -y --no-progress
+          "ALVORA_VLC_DIR=C:\Program Files\VideoLAN\VLC" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Pasang konfigurasi Firebase desktop
+        shell: pwsh
+        working-directory: ${{ env.PROJECT }}
+        env:
+          FIREBASE_DESKTOP_JSON: ${{ secrets.FIREBASE_DESKTOP_JSON }}
+        run: |
+          if (-not $env:FIREBASE_DESKTOP_JSON) { Write-Error "Secret FIREBASE_DESKTOP_JSON belum diisi"; exit 1 }
+          New-Item -ItemType Directory -Force -Path windows/local-resources | Out-Null
+          Set-Content -Path windows/local-resources/firebase-desktop.json -Value $env:FIREBASE_DESKTOP_JSON -Encoding utf8
+
+      - name: Build MSI
+        shell: pwsh
+        working-directory: ${{ env.PROJECT }}
+        run: .\gradlew.bat :windows:packageMsi --stacktrace
+
+      - name: Terbitkan MSI ke halaman Releases
+        shell: pwsh
+        working-directory: ${{ env.PROJECT }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ver = (Get-Content windows/version.properties | Where-Object { $_ -match '^version=' }) -replace 'version=', ''
+          $msi = Get-ChildItem -Path windows/build -Recurse -Filter "Alvora-$ver.msi" | Select-Object -First 1
+          if (-not $msi) { Write-Error "MSI Alvora-$ver.msi tidak ditemukan"; exit 1 }
+          gh release create "windows-v$ver" $msi.FullName --title "ALVORA MUSIC Windows v$ver" --notes "Commit ${{ github.sha }}" --target "${{ github.sha }}"
