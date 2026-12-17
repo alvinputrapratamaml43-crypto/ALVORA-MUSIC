@@ -1,0 +1,108 @@
+name Build EXE Windows ALVORA MUSIC
+
+on:
+  push:
+    branches: [main, master]
+    paths: ['**.zip', '.github/workflows/build-windows.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-windows-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    env:
+      # Opsional: isi dengan isi file windows/local-resources/firebase-desktop.json
+      FIREBASE_DESKTOP_JSON: ${{ secrets.FIREBASE_DESKTOP_JSON }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Ekstrak zip otomatis (atau pakai folder repo jika tanpa zip)
+        run: |
+          ZIP=$(ls -t *.zip 2>/dev/null | head -n1 || true)
+          if [ -n "$ZIP" ]; then
+            echo "Mengekstrak $ZIP"
+            mkdir -p "$RUNNER_TEMP/src"
+            unzip -q "$ZIP" -d "$RUNNER_TEMP/src"
+            ROOT="$RUNNER_TEMP/src"
+          else
+            echo "Tidak ada zip, memakai isi repo"
+            ROOT="$GITHUB_WORKSPACE"
+          fi
+          GRADLEW=$(find "$ROOT" -maxdepth 3 -name gradlew | head -n1)
+          if [ -z "$GRADLEW" ]; then echo "::error::gradlew tidak ditemukan"; exit 1; fi
+          echo "PROJECT=$(dirname "$GRADLEW")" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Pasang VLC 64-bit (dibundel ke dalam installer)
+        run: |
+          choco install vlc -y --no-progress
+          VLC="C:/Program Files/VideoLAN/VLC"
+          test -f "$VLC/libvlc.dll" || { echo "::error::libvlc.dll tidak ditemukan"; exit 1; }
+          echo "ALVORA_VLC_DIR=$VLC" >> "$GITHUB_ENV"
+
+      - name: Pasang WiX Toolset 3 (dibutuhkan jpackage untuk .exe/.msi)
+        shell: pwsh
+        run: |
+          $wix = Get-ChildItem "C:\Program Files (x86)\WiX Toolset v3*\bin" -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $wix) {
+            choco install wixtoolset -y --no-progress
+            $wix = Get-ChildItem "C:\Program Files (x86)\WiX Toolset v3*\bin" | Select-Object -First 1
+          }
+          if (-not $wix) { throw "WiX Toolset tidak ditemukan" }
+          $wix.FullName | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+
+      - name: Siapkan konfigurasi Firebase desktop
+        working-directory: ${{ env.PROJECT }}
+        run: |
+          mkdir -p windows/local-resources
+          if [ -n "$FIREBASE_DESKTOP_JSON" ]; then
+            printf '%s' "$FIREBASE_DESKTOP_JSON" > windows/local-resources/firebase-desktop.json
+          else
+            echo "::warning::Secret FIREBASE_DESKTOP_JSON kosong. Memakai placeholder: fitur sinkronisasi/Listen Together (Firestore) tidak akan aktif, pemutaran musik tetap jalan."
+            printf '{"projectId":"alvora-placeholder","apiKey":"AIzaSyPlaceholder-not-configured"}' > windows/local-resources/firebase-desktop.json
+          fi
+
+      - name: Build installer EXE dan MSI
+        working-directory: ${{ env.PROJECT }}
+        run: |
+          chmod +x gradlew
+          ./gradlew :windows:packageReleaseExe :windows:packageReleaseMsi --stacktrace
+
+      - name: Kumpulkan hasil build
+        working-directory: ${{ env.PROJECT }}
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/out"
+          find windows/build/compose/binaries -type f \( -name '*.exe' -o -name '*.msi' \) -exec cp -v {} "$GITHUB_WORKSPACE/out/" \;
+          ls -la "$GITHUB_WORKSPACE/out"
+          ls "$GITHUB_WORKSPACE/out"/*.exe >/dev/null || { echo "::error::File .exe tidak terbentuk"; exit 1; }
+          VER=$(grep -m1 '^version=' windows/version.properties | cut -d= -f2 | tr -d '\r')
+          echo "WINVER=$VER" >> "$GITHUB_ENV"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ALVORA-MUSIC-windows
+          path: out/*
+
+      - name: Terbitkan di halaman Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="windows-v$WINVER"
+          gh release create "$TAG" out/* --title "ALVORA MUSIC Windows v$WINVER" --notes "Commit ${{ github.sha }}" --target "${{ github.sha }}" \
+            || gh release upload "$TAG" out/* --clobber
